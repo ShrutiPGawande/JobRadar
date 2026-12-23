@@ -1,0 +1,165 @@
+JOBRADAR — CURSOR AI CODE GENERATION RULES
+==========================================
+This file controls how AI generates code in this repository. Rules are
+binding. When a rule here conflicts with generated habits, this file wins.
+When code touches data shapes, endpoints, or schema, defer to the reference
+documents named under PROJECT IDENTITY.
+
+
+PROJECT IDENTITY
+----------------------------------------
+- JobRadar is an AI-powered job aggregator SaaS: it scrapes four job sources every 30 minutes, deduplicates postings, scores each against a user profile with Claude, and delivers real-time and email alerts plus a filtered feed, an application tracker, and weekly insights.
+- Backend stack: Python 3.11, FastAPI (async), SQLAlchemy 2.x (async), asyncpg, PostgreSQL 15+, Alembic.
+- Frontend stack: React 18, Vite, Tailwind CSS v3, Axios, React Router v6.
+- AI model used in the app is exactly claude-sonnet-4-6 — never change, alias, or substitute this string anywhere.
+- Source-of-truth documents (read before generating; never contradict): JOBRADAR_PROJECT_DOCS.md, API-CONTRACTS.md, DATA-MODEL.md.
+- Supporting documents: overview.md, PRD.md, BACKLOG.md, ARCH.md, CLAUDE_PROJECT_INSTRUCTIONS.md.
+- Never invent fields, endpoints, response shapes, or architecture not present in the source-of-truth documents.
+
+
+BACKEND FOLDER RULES
+----------------------------------------
+- backend/app/main.py — FastAPI app, lifespan startup/shutdown, router includes, CORS, global exception handler only.
+- backend/app/routers/ — HTTP handlers only; max 30 lines per handler; no business logic; one file per domain (auth, jobs, profile, saved, alerts, ai).
+- backend/app/services/ — all business logic; one file per domain (normalizer, deduplicator, scorer, alerter, scheduler).
+- backend/app/services/scrapers/ — one file per source (indeed.py, remoteok.py, hn_hiring.py, wellfound.py) plus base.py; nothing else.
+- backend/app/models/ — SQLAlchemy models only; no methods except __repr__; one file per table.
+- backend/app/schemas/ — Pydantic v2 schemas only; no logic, no DB access.
+- backend/app/core/ — config.py, database.py, security.py only; no feature logic.
+- backend/alembic/ — migration environment and versions/ only.
+- backend/tests/ — pytest suites and conftest.py only.
+- Never create a backend/app/repositories/ folder — data access lives inside services using select() + await session.execute().
+- Max file size is 200 lines; split any file that exceeds it into smaller cohesive modules.
+- Every package folder must contain an __init__.py; models/__init__.py must import all six models so Alembic autodiscovers them.
+
+
+NAMING CONVENTIONS
+----------------------------------------
+- Python files: snake_case.
+- Python classes: PascalCase.
+- SQLAlchemy models: PascalCase with no suffix (User, UserProfile, Job, JobMatch, SavedJob, Alert).
+- Pydantic schemas: PascalCase with a Schema suffix (UserCreateSchema, UserReadSchema, JobReadSchema, ProfileUpdateSchema, SavedJobReadSchema, AlertReadSchema).
+- FastAPI routers: snake_case file name; the APIRouter instance variable is always named router.
+- React components: PascalCase.jsx in src/components/.
+- React hooks: camelCase starting with use, in src/hooks/ (useJobs, useWebSocket, useAuth).
+- React pages: PascalCase.jsx in src/pages/ (Auth, Feed, Dashboard, Saved, Profile).
+- Axios API modules: lowercase resource name in src/api/ (client.js, auth.js, jobs.js, profile.js, saved.js, alerts.js).
+- CSS: Tailwind utility classes only; never create custom .css files.
+
+
+PYTHON / FASTAPI RULES
+----------------------------------------
+- All route handlers must be async def.
+- All database calls must use await.
+- Never use session.query() — use select() with await session.execute().
+- Never use synchronous SQLAlchemy, synchronous engines, or blocking drivers; the DSN scheme is postgresql+asyncpg.
+- Never put business logic in routers — call a service function and return its result.
+- Always use Depends(get_db) for the database session in route handlers.
+- Always set model_config = ConfigDict(from_attributes=True) in Pydantic schemas — never class Config: orm_mode.
+- Never use @app.on_event() — use the lifespan context manager in main.py.
+- Always validate request bodies via Pydantic schemas; never read raw request JSON manually.
+- Always type email fields with EmailStr (install pydantic[email]).
+- Never catch bare Exception in route handlers — raise HTTPException with a specific status, or catch a specific exception type.
+- Never log PII: no email addresses, names, access/refresh tokens, passwords, or full user objects in any log line.
+- Log at INFO: request received, job counts ingested, scrape results per source, alert sent.
+- Log at ERROR: Claude API failure, scraper failure (with source name), DB constraint violation.
+- Always add this exact comment at the top of each model file: "# Source of truth: DATA-MODEL.md — [table_name] table".
+
+
+RESPONSE FORMAT RULES
+----------------------------------------
+- Every HTTP endpoint must return the standard envelope defined in API-CONTRACTS.md — no exceptions.
+- Success single object: {"success": true, "data": {...}, "message": "..."}.
+- Success list: {"success": true, "data": [...], "message": "...", "meta": {"total": N, "page": N, "page_size": N, "total_pages": N}}.
+- Error: {"success": false, "error": {"code": "SCREAMING_SNAKE_CASE", "message": "...", "field": "field_name or null"}}.
+- Error codes must come from the API-CONTRACTS.md error table (UNAUTHORIZED, TOKEN_EXPIRED, FORBIDDEN, NOT_FOUND, VALIDATION_ERROR, EMAIL_ALREADY_EXISTS, JOB_ALREADY_SAVED, RATE_LIMIT_EXCEEDED, INTERNAL_ERROR, and the reserved/internal codes) — never invent new codes.
+- Never return raw SQLAlchemy model objects — always serialize through a Pydantic schema.
+- Never return Python exceptions directly — convert to HTTPException whose handler emits the error envelope.
+- The global exception handler returns the error envelope with code INTERNAL_ERROR on any unhandled exception — never a stack trace or {"detail": ...}.
+- GET /saved returns the grouped object as data with no meta (it is not flat-paginated); GET /alerts puts unread_count inside meta.
+- WebSocket frames are not enveloped — send the new_match payload shape from API-CONTRACTS.md verbatim.
+
+
+SCRAPER RULES
+----------------------------------------
+- Every scraper class must extend BaseScraper.
+- The scrape() method must never raise — wrap fetch() in try/except and return [] on any error.
+- Always log scraper errors with the source name and the exception message (no PII).
+- Never crash the pipeline if one scraper fails — gather results and continue with the sources that succeeded.
+- Truncate job descriptions to 3000 characters before any processing.
+- RemoteOK: skip the leading metadata element and keep only items posted within 24 hours.
+- HN Who's Hiring: skip comment IDs already present in the database.
+- Wellfound: return [] on fetch/parse failure (it may require JS rendering).
+
+
+CLAUDE AI RULES
+----------------------------------------
+- Only call Claude in app/services/scorer.py and app/routers/ai.py — nowhere else.
+- Always use model claude-sonnet-4-6.
+- Always wrap Claude calls in try/except and return None on failure — never let a Claude error raise out of the scoring function.
+- Always parse the Claude JSON response with json.loads() inside a try/except; on parse failure return None and skip that job-user pair.
+- Always use asyncio.Semaphore(5) when scoring multiple jobs concurrently — never exceed five in-flight Claude calls.
+- Never send a job description longer than 3000 characters to Claude.
+- Never log the full Claude response or the full prompt (they may contain scraped PII).
+- Use the async Anthropic client; never use a blocking client in the async path.
+
+
+DATABASE RULES
+----------------------------------------
+- All primary keys are UUID generated with uuid4 (PostgreSQL UUID(as_uuid=True)).
+- All DateTime columns must set timezone=True.
+- All timestamps are stored in UTC.
+- Never commit inside a request-path service function — the router owns the transaction and commits.
+- The background pipeline (services/scheduler.py) owns its own transaction and commits at the end of a pipeline run.
+- Always flush before reading a generated ID: await session.flush().
+- Always add UniqueConstraint(job_id, user_id) on job_matches and UniqueConstraint(user_id, job_id) on saved_jobs.
+- Enforce score range 0–100 and alert_threshold range 50–100 via Pydantic validation (and a CHECK constraint where declared in DATA-MODEL.md).
+- Run "alembic revision --autogenerate -m [snake_case_description]" after every model change, then "alembic upgrade head".
+- Check every autogenerated migration before running it: ARRAY columns render as postgresql.ARRAY(sa.String()), UUID columns as postgresql.UUID(as_uuid=True), and the postgresql dialect import is present.
+- Store enum columns as CHECK-constrained VARCHAR via SQLEnum(..., native_enum=False) — do not create native PostgreSQL ENUM types.
+
+
+FRONTEND RULES
+----------------------------------------
+- Never call fetch() directly — use the Axios instance in src/api/client.js.
+- Never hardcode API or WebSocket URLs — use import.meta.env.VITE_API_BASE_URL and import.meta.env.VITE_WS_BASE_URL.
+- Never store tokens in sessionStorage — use localStorage with keys jobradar_access_token and jobradar_refresh_token.
+- The Axios client attaches the Bearer access token, and on a 401 calls POST /auth/refresh once, stores the new token, and retries the original request; on refresh failure it clears tokens and redirects to /auth.
+- Always protect authenticated routes with the AuthGuard component.
+- All data-fetching logic goes in custom hooks in src/hooks/ — never inline fetch logic in page components.
+- All Axios API functions go in src/api/ — one file per resource.
+- Never use a component library (no shadcn, MUI, Chakra) — Tailwind utility classes only.
+- ScoreBadge colors: score 80 and above = bg-green-100 text-green-800; 60–79 = bg-yellow-100 text-yellow-800; below 60 = bg-gray-100 text-gray-600.
+- Use React Router v6 syntax only — Routes and Route; never Switch or Redirect.
+- All responses arrive in the standard envelope — read data, meta, and error.code; never assume a raw body.
+
+
+TESTING RULES
+----------------------------------------
+- Every service function must have at least one unit test.
+- Mock httpx calls in scraper tests using pytest-httpx or respx — never hit live source URLs.
+- Mock the Anthropic client in scorer tests — never make a real Claude API call in tests.
+- Use pytest-asyncio for all async tests.
+- The test database is SQLite in-memory — never use the real PostgreSQL database in tests. (Note: ARRAY columns need a compatibility shim under SQLite; follow QUALITY.md for the agreed approach.)
+- Test file naming: test_[module_name].py mirroring the service file name (test_scrapers.py, test_deduplicator.py, test_scorer.py, test_jobs_api.py, test_alerts.py).
+- conftest.py provides the test DB, an httpx AsyncClient fixture, and an auth_headers fixture.
+
+
+WEBSOCKET RULES
+----------------------------------------
+- ConnectionManager is a single module-level instance named manager in app/services/alerter.py.
+- Never create more than one ConnectionManager instance.
+- The WebSocket endpoint validates user_id against the users table and closes with code 4001 if no such user exists.
+- Always handle WebSocketDisconnect gracefully — remove the connection from active_connections and do not raise.
+- The keep-alive loop uses await websocket.receive_text(); its content is ignored.
+- The frontend useWebSocket hook must reconnect with a 5-second delay on close.
+
+
+DEPLOYMENT RULES
+----------------------------------------
+- Always update both backend/.env.example and frontend/.env.example when adding a new environment variable.
+- Never commit .env files.
+- Never hardcode secrets, keys, or URLs — read all configuration from settings (backend) or import.meta.env (frontend).
+- Railway hosts the backend with a PostgreSQL add-on; the build command includes "alembic upgrade head" before the server starts.
+- Vercel hosts the SPA; vercel.json rewrites all routes to /index.html for React Router.
+- Always set the ENVIRONMENT variable (development or production) and use it to toggle debug behavior; expose it at GET /health.
